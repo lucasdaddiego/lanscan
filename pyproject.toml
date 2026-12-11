@@ -49,6 +49,11 @@ dev = [
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[tool.uv]
+# Supply-chain age gate: resolve only releases at least 7 days old (hijacked releases surface
+# within days). A security fix younger than that needs `exclude-newer-package = { <pkg> = false }`.
+exclude-newer = "7 days"
+
 [tool.hatch.build.targets.wheel]
 packages = ["lanscan"]
 
