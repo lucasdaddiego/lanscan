@@ -911,9 +911,67 @@ async def test_apply_merges_kept_full_scan_results(monkeypatch):
     app = make_app(monkeypatch, devices=[dev])
     async with app.run_test() as pilot:
         await run_scan(app, pilot)
-        app._full_ports = {"192.168.0.1": [443, 8443]}
+        app._full_ports = {"192.168.0.1": [2222, 50000]}  # outside the refresh's port set
         await run_scan(app, pilot)
-        assert app._devices[0].open_ports == [80, 443, 8443]
+        assert app._devices[0].open_ports == [80, 2222, 50000]
+
+
+async def test_apply_drops_a_full_scan_port_the_refresh_found_closed(monkeypatch):
+    # The refresh probes the common ports itself: one of them that the full scan
+    # saw open and this probe did not is closed now, and it stays dropped.
+    devs = [Device(ip="192.168.0.1", open_ports=[80])]
+    app = make_app(monkeypatch, devices=devs, no_ports=False)
+    async with app.run_test() as pilot:
+        await run_scan(app, pilot)
+        app._full_ports = {"192.168.0.1": [80, 443, 50000]}
+        devs[0] = Device(ip="192.168.0.1", open_ports=[80])
+        await run_scan(app, pilot)
+        assert app._devices[0].open_ports == [80, 50000]
+        assert app._full_ports["192.168.0.1"] == [80, 50000]
+
+
+async def test_apply_keeps_full_scan_ports_when_the_refresh_probed_none(monkeypatch):
+    # With the port scan off the refresh says nothing about any port.
+    devs = [Device(ip="192.168.0.1")]
+    app = make_app(monkeypatch, devices=devs, no_ports=True)
+    assert app._ports is False
+    async with app.run_test() as pilot:
+        await run_scan(app, pilot)
+        app._full_ports = {"192.168.0.1": [443, 50000]}
+        await run_scan(app, pilot)
+        assert app._devices[0].open_ports == [443, 50000]
+
+
+async def test_full_scan_ports_do_not_pass_to_a_new_host_on_the_same_ip(monkeypatch):
+    old = Device(ip="192.168.0.1", mac="AA:AA:AA:AA:AA:01", open_ports=[22])
+    devs = [old]
+    app = make_app(monkeypatch, devices=devs)
+
+    async def fake_full(ip, *, progress=None, **kw):
+        return [22, 50000]
+
+    monkeypatch.setattr(tui.ports, "full_scan", fake_full)
+    async with app.run_test() as pilot:
+        await run_scan(app, pilot)
+        app._selected_ip = "192.168.0.1"
+        app.action_full_scan()
+        for _ in range(200):
+            await pilot.pause()
+            if app._fullscan is None and "192.168.0.1" in app._full_ports:
+                break
+        # The same host on a later refresh keeps its result.
+        devs[0] = Device(ip="192.168.0.1", mac="AA:AA:AA:AA:AA:01", open_ports=[22])
+        await run_scan(app, pilot)
+        assert app._devices[0].open_ports == [22, 50000]
+        # Another host takes the address: the result does not describe it.
+        devs[0] = Device(ip="192.168.0.1", mac="BB:BB:BB:BB:BB:02", open_ports=[80])
+        await run_scan(app, pilot)
+        assert app._devices[0].open_ports == [80]
+        assert "192.168.0.1" not in app._full_ports
+        # The first host comes back: its old result stays gone.
+        devs[0] = Device(ip="192.168.0.1", mac="AA:AA:AA:AA:AA:01", open_ports=[22])
+        await run_scan(app, pilot)
+        assert app._devices[0].open_ports == [22]
 
 
 async def test_full_scan_success(monkeypatch):

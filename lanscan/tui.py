@@ -279,6 +279,7 @@ class LanScanApp(App[None]):
         self._kind = args.kind  # None | "wifi" | "ethernet"
         self._ports = not args.no_ports
         self._full_ports: dict[str, list[int]] = {}  # IP -> last full-scan result
+        self._full_macs: dict[str, str] = {}  # IP -> MAC of the host that result describes
         # (ip, done, total) while a full scan runs, and the worker running it.
         self._fullscan: tuple[str, int, int] | None = None
         self._fullscan_worker: Worker[None] | None = None
@@ -378,18 +379,19 @@ class LanScanApp(App[None]):
             self._ifaces = net.discover_interfaces(only_device=self.args.interface, only_kind=kind)
             self._update_status()
             await vendors.preload()  # one-off parse off the loop; no-op after
+            probed = self._ports  # whether this run probes the common ports
             devices = await scan(
                 self._ifaces,
                 resolve=not self.args.no_resolve,
                 mdns=self._mdns,
                 ssdp_enabled=not self.args.no_ssdp,
-                scan_ports=self._ports,
+                scan_ports=probed,
                 http_id=not self.args.no_http,
                 timeout=self.args.timeout,
                 progress=self._on_progress,
             )
             if self._kind == kind:  # scope unchanged → the results still describe it
-                self._apply(devices)
+                self._apply(devices, ports_probed=probed)
         except asyncio.CancelledError:
             cancelled = True
             raise
@@ -425,7 +427,7 @@ class LanScanApp(App[None]):
             self._status_at = now
             self._update_status()
 
-    def _apply(self, devices: list[Device]) -> None:
+    def _apply(self, devices: list[Device], ports_probed: bool = False) -> None:
         current = {d.ip for d in devices}
         # History owns first_seen / ever_seen / remembered_name. merge() returns a
         # *new* map when it prunes to MAX_RECORDS, so rebind rather than dropping
@@ -436,8 +438,22 @@ class LanScanApp(App[None]):
         self._new = (current - self._known) if self._scanned_once else set()
         self._known |= current
         for d in devices:  # keep any on-demand full-scan results across refreshes
-            if d.ip in self._full_ports:
-                d.open_ports = sorted(set(d.open_ports) | set(self._full_ports[d.ip]))
+            if d.ip not in self._full_ports:
+                continue
+            owner = self._full_macs.get(d.ip)
+            if owner and d.mac and d.mac != owner:
+                # Another host has the address now: the result is not about it.
+                del self._full_ports[d.ip]
+                del self._full_macs[d.ip]
+                continue
+            kept = self._full_ports[d.ip]
+            if ports_probed:
+                # This refresh probed the common ports itself, so one of them
+                # that it did not find open is closed now. Forget it, or it
+                # stays listed as open for the rest of the session.
+                kept = [p for p in kept if p not in ports.COMMON_PORTS or p in d.open_ports]
+                self._full_ports[d.ip] = kept
+            d.open_ports = sorted(set(d.open_ports) | set(kept))
         self._devices = devices
         self._devices_ifaces = list(self._ifaces)  # this scan's (set when it started)
         self._refresh_table()
@@ -883,8 +899,11 @@ class LanScanApp(App[None]):
             self._refresh_detail()  # clear the "scanning…" suffix on every exit path
 
         self._full_ports[ip] = found
+        self._full_macs.pop(ip, None)
         for d in self._devices:
             if d.ip == ip:
+                if d.mac:
+                    self._full_macs[ip] = d.mac
                 d.open_ports = sorted(set(d.open_ports) | set(found))
         self._refresh_detail()
         shown = ", ".join(map(str, found[:15])) + (" …" if len(found) > 15 else "")
