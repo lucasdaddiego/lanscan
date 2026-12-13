@@ -283,6 +283,33 @@ async def test_resolve_again_releases_departed_ip(monkeypatch):
     assert set(md.snapshot()) == {"192.168.0.55"}  # nothing left claiming .41
 
 
+async def test_resolve_drops_an_instance_that_left_meanwhile(monkeypatch):
+    # A goodbye that lands while the resolve is still waiting for its answer
+    # must win: the resolve used to put the departed name back for good.
+    name = "TV._airplay._tcp.local."
+    md = MdnsDiscovery()
+    md._azc = FakeAZC()
+    md._loop = FakeLoop()
+
+    class _LeavesMidRequest(_Info):
+        async def async_request(self, zc, timeout):
+            md._on_service(None, "_airplay._tcp.local.", name, ServiceStateChange.Removed)
+            return True
+
+    info = _LeavesMidRequest(properties={}, addresses=["192.168.0.5"])
+    monkeypatch.setattr(discovery, "AsyncServiceInfo", _info_factory(info))
+    await md._resolve("_airplay._tcp.local.", name)
+    assert md.snapshot() == {}
+    assert md._by_name == {}
+
+    # The instance announces itself again: a resolve that starts after the
+    # goodbye is not held back by it.
+    back = _Info(properties={}, addresses=["192.168.0.5"])
+    monkeypatch.setattr(discovery, "AsyncServiceInfo", _info_factory(back))
+    await md._resolve("_airplay._tcp.local.", name)
+    assert md.snapshot() == {"192.168.0.5": {"name": "TV", "services": {"AirPlay"}}}
+
+
 async def test_resolve_swallows_exceptions(monkeypatch):
     def boom(service_type, name):
         raise RuntimeError("zeroconf blew up")

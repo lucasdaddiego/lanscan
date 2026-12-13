@@ -123,6 +123,7 @@ class MdnsDiscovery:
         self._browser: AsyncServiceBrowser | None = None
         self._by_ip: dict[str, _IpEntry] = {}
         self._by_name: dict[str, _InstanceRecord] = {}  # instance -> {ips, label, instance}
+        self._goodbyes: dict[str, int] = {}  # instance -> Removed events seen so far
 
     async def start(self) -> None:
         self._loop = asyncio.get_running_loop()
@@ -142,7 +143,13 @@ class MdnsDiscovery:
         if state_change in (ServiceStateChange.Added, ServiceStateChange.Updated):
             asyncio.run_coroutine_threadsafe(self._resolve(service_type, name), self._loop)
         elif state_change is ServiceStateChange.Removed:
-            self._loop.call_soon_threadsafe(self._forget, name)
+            self._loop.call_soon_threadsafe(self._removed, name)
+
+    def _removed(self, name: str) -> None:
+        """A goodbye: forget the instance, and count it so a resolve that is
+        still waiting for its answer can tell the instance left meanwhile."""
+        self._goodbyes[name] = self._goodbyes.get(name, 0) + 1
+        self._forget(name)
 
     async def _resolve(self, service_type: str, name: str) -> None:
         azc = self._azc
@@ -152,7 +159,13 @@ class MdnsDiscovery:
             key = service_type.removesuffix(".local.").removesuffix(".")
             label = _LABELS.get(key) or sanitize(key)  # we only browse labelled types
             info = AsyncServiceInfo(service_type, name)
+            goodbyes = self._goodbyes.get(name, 0)
             if not await info.async_request(azc.zeroconf, 2500):
+                return
+            # A goodbye that arrived during the request wins: without this the
+            # insert below puts the departed name back, with nothing left to
+            # remove it. A later Added event starts a new resolve.
+            if self._goodbyes.get(name, 0) != goodbyes:
                 return
             instance = sanitize(name.removesuffix("." + service_type).removesuffix(".").strip())
             friendly = _friendly_from_txt(info)
